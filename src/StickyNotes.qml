@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Effects
+import QtQuick.Shapes
 import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
@@ -34,6 +35,18 @@ Item {
     property var trash: null
     property var deskIds: []
     property var hitRegions: []
+    property var noteItems: ({
+    })
+    property string deskMode: ""
+    property var pendingAnchor: null
+    property var dragAnchor: null
+    property var linkModels: []
+    property var pinModels: []
+    property string linkSignature: ""
+    property var swingStates: ({
+    })
+    property int swingTick: 0
+    property bool swingRunning: false
     property int settingsRevision: 0
     // Pointer gestures that start on the stack surface. The stack itself never
     // moves mid-gesture, so its local coordinates stay stable; the desk surface
@@ -150,6 +163,589 @@ Item {
     function syncStackPreview() {
         stackPreviewText.text = activeText;
         stackPreviewText.baselineStates = taskStates(stackPreviewText.text);
+    }
+
+    function newGraphId() {
+        return Date.now().toString(36) + Math.random().toString(36).slice(2);
+    }
+
+    function cloneGraphNotes() {
+        return notes.map((n) => {
+            const copy = Object.assign({
+            }, n);
+            if (Array.isArray(n.anchors))
+                copy.anchors = n.anchors.map((a) => {
+                return Object.assign({
+                }, a);
+            });
+
+            if (Array.isArray(n.links))
+                copy.links = n.links.map((l) => {
+                return Object.assign({
+                }, l);
+            });
+
+            return copy;
+        });
+    }
+
+    function pruneGraph(nextNotes) {
+        const anchorIds = {
+        };
+        for (const n of nextNotes) {
+            if (!Array.isArray(n.anchors))
+                continue;
+
+            n.anchors = n.anchors.filter((a) => {
+                return a && typeof a.id === "string" && Number.isFinite(a.u) && Number.isFinite(a.v);
+            });
+            for (const a of n.anchors) anchorIds[a.id] = true
+        }
+        for (const n of nextNotes) {
+            if (!Array.isArray(n.links))
+                continue;
+
+            n.links = n.links.filter((l) => {
+                return l && typeof l.id === "string" && anchorIds[l.from] && anchorIds[l.to];
+            });
+            if (!n.links.length)
+                delete n.links;
+
+        }
+        const degree = {
+        };
+        for (const n of nextNotes) {
+            for (const l of (n.links || [])) {
+                degree[l.from] = (degree[l.from] || 0) + 1;
+                degree[l.to] = (degree[l.to] || 0) + 1;
+            }
+        }
+        for (const n of nextNotes) {
+            if (Array.isArray(n.anchors)) {
+                const kept = n.anchors.filter((a) => {
+                    return degree[a.id] > 0;
+                });
+                if (kept.length)
+                    n.anchors = kept;
+                else
+                    delete n.anchors;
+            }
+        }
+        return nextNotes;
+    }
+
+    function refreshLinkModels() {
+        const byId = {
+        };
+        const anchorsById = {
+        };
+        const anchorNoteId = {
+        };
+        for (const n of notes) {
+            byId[n.id] = n;
+            if (!Array.isArray(n.anchors))
+                continue;
+
+            for (const a of n.anchors) {
+                anchorsById[a.id] = a;
+                anchorNoteId[a.id] = n.id;
+            }
+        }
+        const models = [];
+        const pins = {
+        };
+        for (const n of notes) {
+            if (!Array.isArray(n.links))
+                continue;
+
+            for (const l of n.links) {
+                const fromAnchor = anchorsById[l.from];
+                const toAnchor = anchorsById[l.to];
+                if (!fromAnchor || !toAnchor)
+                    continue;
+
+                const fromNote = byId[anchorNoteId[l.from]];
+                const toNote = byId[anchorNoteId[l.to]];
+                if (!fromNote || !toNote || !fromNote.detached || !toNote.detached)
+                    continue;
+
+                models.push({
+                    "id": l.id,
+                    "length": Number.isFinite(l.length) ? l.length : 0,
+                    "from": {
+                        "anchorId": l.from,
+                        "noteId": fromNote.id,
+                        "u": fromAnchor.u,
+                        "v": fromAnchor.v
+                    },
+                    "to": {
+                        "anchorId": l.to,
+                        "noteId": toNote.id,
+                        "u": toAnchor.u,
+                        "v": toAnchor.v
+                    }
+                });
+                pins[l.from] = {
+                    "id": l.from,
+                    "noteId": fromNote.id,
+                    "u": fromAnchor.u,
+                    "v": fromAnchor.v
+                };
+                pins[l.to] = {
+                    "id": l.to,
+                    "noteId": toNote.id,
+                    "u": toAnchor.u,
+                    "v": toAnchor.v
+                };
+            }
+        }
+        const pinList = Object.keys(pins).map((id) => {
+            return pins[id];
+        });
+        const signature = JSON.stringify([models, pinList]);
+        if (signature === linkSignature)
+            return ;
+
+        linkSignature = signature;
+        linkModels = models;
+        pinModels = pinList;
+    }
+
+    function registerNoteItem(id, item) {
+        const next = Object.assign({
+        }, noteItems);
+        next[id] = item;
+        noteItems = next;
+    }
+
+    function unregisterNoteItem(id, item) {
+        if (noteItems[id] !== item)
+            return ;
+
+        const next = Object.assign({
+        }, noteItems);
+        delete next[id];
+        noteItems = next;
+    }
+
+    function anchorPoint(anchor) {
+        if (!anchor)
+            return null;
+
+        const item = noteItems[anchor.noteId];
+        if (!item)
+            return null;
+
+        const w = item.width;
+        const h = item.height;
+        const cx = item.x + w / 2;
+        const cy = item.y + h / 2;
+        const s = item.scale || 1;
+        const r = (item.rotation || 0) * Math.PI / 180;
+        const anchorId = anchor.id || anchor.anchorId || "";
+        const dragged = dragAnchor && anchorId && dragAnchor.id === anchorId;
+        const u = dragged ? dragAnchor.u : anchor.u;
+        const v = dragged ? dragAnchor.v : anchor.v;
+        const lx = (u * w - w / 2) * s;
+        const ly = (v * h - h / 2) * s;
+        return {
+            "x": cx + lx * Math.cos(r) - ly * Math.sin(r),
+            "y": cy + lx * Math.sin(r) + ly * Math.cos(r)
+        };
+    }
+
+    function nearestAnchor(noteId, x, y, w, h) {
+        if (!w || !h)
+            return null;
+
+        let best = null;
+        let bestDist = 12;
+        for (const a of pinModels) {
+            if (a.noteId !== noteId)
+                continue;
+
+            const d = Math.hypot(a.u * w - x, a.v * h - y);
+            if (d <= bestDist) {
+                best = a;
+                bestDist = d;
+            }
+        }
+        return best;
+    }
+
+    function toggleDeskMode(mode) {
+        const next = deskMode === mode ? "" : mode;
+        deskMode = next;
+        pendingAnchor = null;
+        dragAnchor = null;
+        if (next)
+            Qt.callLater(() => {
+            return deskKeyCatcher.forceActiveFocus();
+        });
+
+    }
+
+    function exitDeskMode() {
+        if (deskMode === "" && !pendingAnchor && !dragAnchor)
+            return ;
+
+        deskMode = "";
+        pendingAnchor = null;
+        dragAnchor = null;
+    }
+
+    function startAnchorDrag(anchorId, noteId, u, v) {
+        if (!anchorId || !noteId)
+            return ;
+
+        dragAnchor = {
+            "id": anchorId,
+            "noteId": noteId,
+            "u": Math.max(0, Math.min(1, u)),
+            "v": Math.max(0, Math.min(1, v))
+        };
+    }
+
+    function cancelAnchorDrag() {
+        dragAnchor = null;
+    }
+
+    function commitAnchorDrag() {
+        if (!dragAnchor)
+            return ;
+
+        const dragged = dragAnchor;
+        dragAnchor = null;
+        const next = cloneGraphNotes();
+        let changed = false;
+        let movedU = 0;
+        let movedV = 0;
+        for (const n of next) {
+            if (!Array.isArray(n.anchors))
+                continue;
+
+            const anchor = n.anchors.find((a) => {
+                return a.id === dragged.id;
+            });
+            if (!anchor)
+                continue;
+
+            const u = Math.round(dragged.u * 10000) / 10000;
+            const v = Math.round(dragged.v * 10000) / 10000;
+            if (anchor.u !== u || anchor.v !== v) {
+                anchor.u = u;
+                anchor.v = v;
+                changed = true;
+                movedU = u;
+                movedV = v;
+            }
+            break;
+        }
+        if (!changed)
+            return ;
+
+        notes = next;
+        saveTimer.restart();
+        if (pendingAnchor && pendingAnchor.id === dragged.id)
+            pendingAnchor = {
+            "id": dragged.id,
+            "noteId": dragged.noteId,
+            "u": movedU,
+            "v": movedV
+        };
+
+    }
+
+    function handleDeskClick(noteId, x, y, w, h) {
+        if (deskMode !== "link" || !w || !h)
+            return ;
+
+        const u = Math.max(0, Math.min(1, x / w));
+        const v = Math.max(0, Math.min(1, y / h));
+        if (pendingAnchor && pendingAnchor.noteId === noteId) {
+            const px = pendingAnchor.u * w;
+            const py = pendingAnchor.v * h;
+            if (Math.hypot(px - x, py - y) <= 12) {
+                pendingAnchor = null;
+                return ;
+            }
+        }
+        const hit = nearestAnchor(noteId, x, y, w, h);
+        const target = hit ? {
+            "id": hit.id,
+            "noteId": noteId,
+            "u": hit.u,
+            "v": hit.v
+        } : {
+            "id": "",
+            "noteId": noteId,
+            "u": u,
+            "v": v
+        };
+        if (!pendingAnchor) {
+            pendingAnchor = target;
+            return ;
+        }
+        commitLink(pendingAnchor, target);
+    }
+
+    function commitLink(from, to) {
+        if (!from || !to) {
+            pendingAnchor = null;
+            return ;
+        }
+        if (from.id && to.id && from.id === to.id) {
+            pendingAnchor = null;
+            return ;
+        }
+        if (from.id && to.id) {
+            let duplicate = false;
+            for (const n of notes) {
+                for (const l of (n.links || [])) {
+                    if ((l.from === from.id && l.to === to.id) || (l.from === to.id && l.to === from.id)) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (duplicate)
+                    break;
+
+            }
+            if (duplicate) {
+                pendingAnchor = null;
+                return ;
+            }
+        }
+        const next = cloneGraphNotes();
+        const src = next.find((n) => {
+            return n.id === from.noteId;
+        });
+        const dst = next.find((n) => {
+            return n.id === to.noteId;
+        });
+        if (!src || !dst) {
+            pendingAnchor = null;
+            return ;
+        }
+        let fromAnchor = null;
+        if (from.id)
+            fromAnchor = (src.anchors || []).find((a) => {
+            return a.id === from.id;
+        });
+
+        if (!fromAnchor) {
+            fromAnchor = {
+                "id": newGraphId(),
+                "u": from.u,
+                "v": from.v
+            };
+            if (!Array.isArray(src.anchors))
+                src.anchors = [];
+
+            src.anchors.push(fromAnchor);
+        }
+        let toAnchor = null;
+        if (to.id)
+            toAnchor = (dst.anchors || []).find((a) => {
+            return a.id === to.id;
+        });
+
+        if (!toAnchor) {
+            toAnchor = {
+                "id": newGraphId(),
+                "u": to.u,
+                "v": to.v
+            };
+            if (!Array.isArray(dst.anchors))
+                dst.anchors = [];
+
+            dst.anchors.push(toAnchor);
+        }
+        if (fromAnchor.id === toAnchor.id) {
+            pendingAnchor = null;
+            return ;
+        }
+        const pa = anchorPoint({
+            "noteId": from.noteId,
+            "u": fromAnchor.u,
+            "v": fromAnchor.v
+        });
+        const pb = anchorPoint({
+            "noteId": to.noteId,
+            "u": toAnchor.u,
+            "v": toAnchor.v
+        });
+        const d = pa && pb ? Math.hypot(pb.x - pa.x, pb.y - pa.y) : 100;
+        const length = Math.round(d + Math.max(24, d * 0.08));
+        if (!Array.isArray(src.links))
+            src.links = [];
+
+        src.links.push({
+            "id": newGraphId(),
+            "from": fromAnchor.id,
+            "to": toAnchor.id,
+            "length": length
+        });
+        notes = next;
+        saveTimer.restart();
+        pendingAnchor = null;
+    }
+
+    function deleteAnchor(anchorId) {
+        if (!anchorId)
+            return ;
+
+        const next = cloneGraphNotes();
+        for (const n of next) {
+            if (Array.isArray(n.anchors))
+                n.anchors = n.anchors.filter((a) => {
+                return a.id !== anchorId;
+            });
+
+            if (Array.isArray(n.links))
+                n.links = n.links.filter((l) => {
+                return l.from !== anchorId && l.to !== anchorId;
+            });
+
+        }
+        pruneGraph(next);
+        notes = next;
+        saveTimer.restart();
+        if (pendingAnchor && pendingAnchor.id === anchorId)
+            pendingAnchor = null;
+
+        if (dragAnchor && dragAnchor.id === anchorId)
+            dragAnchor = null;
+
+    }
+
+    function kickSwings(noteId, dx, dy) {
+        if (!Number.isFinite(dx) || !Number.isFinite(dy) || (Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01))
+            return ;
+
+        let touched = false;
+        for (const l of linkModels) {
+            if (l.from.noteId !== noteId && l.to.noteId !== noteId)
+                continue;
+
+            let st = swingStates[l.id];
+            if (!st) {
+                st = {
+                    "x": 0,
+                    "v": 0
+                };
+                swingStates[l.id] = st;
+            }
+            st.v = Math.max(-240, Math.min(240, st.v + dx * 3 + dy * 0.5));
+            touched = true;
+        }
+        if (touched)
+            swingRunning = true;
+
+    }
+
+    function stepSwing() {
+        let active = false;
+        for (const id of Object.keys(swingStates)) {
+            const st = swingStates[id];
+            if (!st)
+                continue;
+
+            const a = -110 * st.x - 3.2 * st.v;
+            st.v += a * 0.033;
+            st.x += st.v * 0.033;
+            if (Math.abs(st.x) < 0.06 && Math.abs(st.v) < 0.4) {
+                st.x = 0;
+                st.v = 0;
+            } else {
+                active = true;
+            }
+        }
+        swingTick++;
+        if (!active)
+            swingRunning = false;
+
+    }
+
+    function sinhSafe(x) {
+        const e = Math.exp(x);
+        return (e - 1 / e) / 2;
+    }
+
+    function coshSafe(x) {
+        const e = Math.exp(x);
+        return (e + 1 / e) / 2;
+    }
+
+    function atanhSafe(x) {
+        const z = Math.max(-0.999999, Math.min(0.999999, x));
+        return 0.5 * Math.log((1 + z) / (1 - z));
+    }
+
+    function ropeCurve(link) {
+        void swingTick;
+        const a = anchorPoint(link.from);
+        const b = anchorPoint(link.to);
+        if (!a || !b)
+            return [];
+
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist < 0.5)
+            return [];
+
+        const rope = Math.max(Number.isFinite(link.length) ? link.length : 0, dist);
+        const slack = rope - dist;
+        const count = Math.max(8, Math.min(44, Math.ceil(dist / 18)));
+        const sign = dx < 0 ? -1 : 1;
+        const h = Math.abs(dx);
+        let aParam = 0;
+        let xA = 0;
+        let catenary = false;
+        if (slack > 0.5 && h > 1) {
+            const S = Math.sqrt(Math.max(0, rope * rope - dy * dy)) / 2;
+            const R = 2 * S / h;
+            if (R >= 1) {
+                let lo = 1e-06;
+                let hi = 1;
+                let guard = 0;
+                while (sinhSafe(hi) / hi < R && hi < 80 && guard++ < 40)hi *= 2
+                if (hi < 80 && sinhSafe(hi) / hi >= R) {
+                    for (let k = 0; k < 40; k++) {
+                        const mid = (lo + hi) / 2;
+                        if (sinhSafe(mid) / mid < R)
+                            lo = mid;
+                        else
+                            hi = mid;
+                    }
+                    const u = (lo + hi) / 2;
+                    aParam = h / (2 * u);
+                    xA = -aParam * atanhSafe(dy / rope) - h / 2;
+                    catenary = true;
+                }
+            }
+        }
+        const c = catenary ? aParam * coshSafe(xA / aParam) : 0;
+        const sag = catenary ? 0 : Math.sqrt(Math.max(0, 3 * dist * slack / 8));
+        const st = swingStates[link.id];
+        const swing = st ? st.x : 0;
+        const pts = [];
+        for (let i = 0; i <= count; i++) {
+            const t = i / count;
+            let x = a.x + dx * t;
+            let y;
+            if (catenary) {
+                const s = t * h;
+                const yRel = c - aParam * coshSafe((s + xA) / aParam);
+                x = a.x + sign * s;
+                y = a.y + yRel;
+            } else {
+                y = a.y + dy * t + sag * 4 * t * (1 - t);
+            }
+            pts.push(Qt.point(x + swing * Math.sin(Math.PI * t), y));
+        }
+        return pts;
     }
 
     // Per-instance settings, falling back to the plugin-wide ones.
@@ -463,6 +1059,7 @@ Item {
         if (ids.join() !== deskIds.join())
             deskIds = ids;
 
+        refreshLinkModels();
     }
     Component.onDestruction: {
         if (saveTimer.running)
@@ -475,6 +1072,15 @@ Item {
 
         interval: 600
         onTriggered: root.persist()
+    }
+
+    Timer {
+        id: swingTimer
+
+        interval: 33
+        repeat: true
+        running: root.swingRunning
+        onTriggered: root.stepSwing()
     }
 
     Timer {
@@ -533,7 +1139,7 @@ Item {
                     throw new Error("Invalid notes format");
 
                 root.lastWritten = raw;
-                root.notes = data.notes;
+                root.notes = root.pruneGraph(data.notes);
                 root.current = Math.max(0, Math.min(root.current, root.stackNotes.length - 1));
                 root.ready = true;
                 root.problem = "";
@@ -851,6 +1457,11 @@ Item {
                 id: editorKeys
 
                 Keys.onPressed: (event) => {
+                    if (root.deskMode !== "" || root.pendingAnchor) {
+                        root.exitDeskMode();
+                        event.accepted = true;
+                        return ;
+                    }
                     const ctrl = event.modifiers & Qt.ControlModifier;
                     if (event.key === Qt.Key_Escape) {
                         if (!root.activeRendered)
@@ -1197,10 +1808,14 @@ Item {
                         syncPreview();
 
                     root.hitRegions = root.hitRegions.concat([hit]);
+                    root.registerNoteItem(modelData, loose);
                 }
-                Component.onDestruction: root.hitRegions = root.hitRegions.filter((r) => {
-                    return r !== hit;
-                })
+                Component.onDestruction: {
+                    root.hitRegions = root.hitRegions.filter((r) => {
+                        return r !== hit;
+                    });
+                    root.unregisterNoteItem(modelData, loose);
+                }
 
                 HoverHandler {
                     id: looseHover
@@ -1222,6 +1837,8 @@ Item {
                     lifted: loose.dragging
 
                     MouseArea {
+                        property point lastScene: Qt.point(0, 0)
+
                         width: parent.width
                         height: root.band
                         cursorShape: loose.dragging ? Qt.ClosedHandCursor : Qt.OpenHandCursor
@@ -1231,10 +1848,16 @@ Item {
                         drag.minimumY: root.clampToArea(-1e+06, -1e+06, loose.width, loose.height).y
                         drag.maximumX: root.clampToArea(1e+06, 1e+06, loose.width, loose.height).x
                         drag.maximumY: root.clampToArea(1e+06, 1e+06, loose.width, loose.height).y
-                        onPressed: loose.raise()
-                        onPositionChanged: {
+                        onPressed: (mouse) => {
+                            loose.raise();
+                            lastScene = mapToItem(loose.parent, mouse.x, mouse.y);
+                        }
+                        onPositionChanged: (mouse) => {
                             if (drag.active) {
                                 loose.dragging = true;
+                                const scenePos = mapToItem(loose.parent, mouse.x, mouse.y);
+                                root.kickSwings(loose.modelData, scenePos.x - lastScene.x, scenePos.y - lastScene.y);
+                                lastScene = scenePos;
                                 root.dropHover = root.overStack(loose.x + loose.width / 2, loose.y + loose.height / 2);
                             }
                         }
@@ -1282,6 +1905,14 @@ Item {
                                 });
 
                             }
+                        }
+
+                        IconButton {
+                            icon: "link"
+                            tip: root.deskMode === "link" ? "Exit connect mode (Esc)" : "Connect notes (click two points)"
+                            visible: loose.active
+                            checked: root.deskMode === "link"
+                            onClicked: root.toggleDeskMode("link")
                         }
 
                     }
@@ -1413,6 +2044,11 @@ Item {
                         id: looseKeys
 
                         Keys.onPressed: (event) => {
+                            if (root.deskMode !== "" || root.pendingAnchor) {
+                                root.exitDeskMode();
+                                event.accepted = true;
+                                return ;
+                            }
                             const ctrl = event.modifiers & Qt.ControlModifier;
                             if (event.key === Qt.Key_Escape) {
                                 if (!loose.rendered)
@@ -1432,6 +2068,25 @@ Item {
                             }
                             event.accepted = true;
                         }
+                    }
+
+                    MouseArea {
+                        id: modeOverlay
+
+                        visible: root.deskMode === "link"
+                        enabled: visible
+                        acceptedButtons: Qt.LeftButton
+                        hoverEnabled: true
+                        cursorShape: Qt.CrossCursor
+                        onClicked: (mouse) => {
+                            root.handleDeskClick(loose.modelData, mouse.x, mouse.y + root.band, loose.width, loose.height);
+                        }
+
+                        anchors {
+                            fill: parent
+                            topMargin: root.band
+                        }
+
                     }
 
                     Row {
@@ -1502,6 +2157,263 @@ Item {
 
         }
 
+        Item {
+            id: deskKeyCatcher
+
+            anchors.fill: parent
+            focus: root.deskMode !== ""
+            Keys.onEscapePressed: root.exitDeskMode()
+        }
+
+        Item {
+            id: ropeLayer
+
+            anchors.fill: parent
+            z: root.topZ() + 1
+
+            Repeater {
+                model: root.linkModels
+
+                Shape {
+                    id: ropeShape
+
+                    required property var modelData
+                    readonly property var pts: root.ropeCurve(modelData)
+
+                    anchors.fill: parent
+
+                    ShapePath {
+                        strokeColor: Qt.rgba(0.25, 0.12, 0.08, 0.22)
+                        strokeWidth: 3.6
+                        fillColor: "transparent"
+                        capStyle: ShapePath.RoundCap
+                        joinStyle: ShapePath.RoundJoin
+
+                        PathPolyline {
+                            path: ropeShape.pts
+                        }
+
+                    }
+
+                    ShapePath {
+                        strokeColor: "#b3261e"
+                        strokeWidth: 2
+                        fillColor: "transparent"
+                        capStyle: ShapePath.RoundCap
+                        joinStyle: ShapePath.RoundJoin
+
+                        PathPolyline {
+                            path: ropeShape.pts
+                        }
+
+                    }
+
+                    ShapePath {
+                        strokeColor: Qt.rgba(1, 0.78, 0.72, 0.55)
+                        strokeWidth: 0.7
+                        fillColor: "transparent"
+                        capStyle: ShapePath.RoundCap
+                        joinStyle: ShapePath.RoundJoin
+
+                        PathPolyline {
+                            path: ropeShape.pts
+                        }
+
+                    }
+
+                    ShapePath {
+                        strokeColor: Qt.rgba(0.35, 0.08, 0.05, 0.55)
+                        strokeWidth: 1
+                        strokeStyle: ShapePath.DashLine
+                        dashPattern: [2, 3]
+                        fillColor: "transparent"
+                        capStyle: ShapePath.RoundCap
+                        joinStyle: ShapePath.RoundJoin
+
+                        PathPolyline {
+                            path: ropeShape.pts
+                        }
+
+                    }
+
+                }
+
+            }
+
+        }
+
+        Item {
+            id: pinLayer
+
+            anchors.fill: parent
+            z: root.topZ() + 2
+
+            Repeater {
+                model: root.pinModels
+
+                Item {
+                    id: pin
+
+                    required property var modelData
+                    readonly property var pt: root.anchorPoint(modelData)
+
+                    width: 20
+                    height: 20
+                    x: pt ? pt.x - width / 2 : -100
+                    y: pt ? pt.y - height / 2 : -100
+                    visible: !!pt
+
+                    Rectangle {
+                        x: 4
+                        y: 5
+                        width: 12
+                        height: 12
+                        radius: 6
+                        color: Qt.rgba(0, 0, 0, 0.28)
+                    }
+
+                    Rectangle {
+                        x: 4
+                        y: 4
+                        width: 12
+                        height: 12
+                        radius: 6
+                        border.width: 1
+                        border.color: Qt.rgba(0.3, 0.06, 0.03, 0.7)
+
+                        gradient: Gradient {
+                            GradientStop {
+                                position: 0
+                                color: "#ff9d8a"
+                            }
+
+                            GradientStop {
+                                position: 1
+                                color: "#9b2015"
+                            }
+
+                        }
+
+                    }
+
+                    Rectangle {
+                        x: 7
+                        y: 6
+                        width: 3
+                        height: 3
+                        radius: 1.5
+                        color: "#ffe9e2"
+                    }
+
+                    MouseArea {
+                        id: pinMouse
+
+                        property point pressPoint: Qt.point(0, 0)
+                        property bool moved: false
+                        property bool handledDouble: false
+
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        acceptedButtons: Qt.LeftButton
+                        cursorShape: root.dragAnchor && root.dragAnchor.id === pin.modelData.id ? Qt.ClosedHandCursor : root.deskMode === "link" ? Qt.PointingHandCursor : Qt.OpenHandCursor
+                        onPressed: (mouse) => {
+                            const item = root.noteItems[pin.modelData.noteId];
+                            if (!item)
+                                return ;
+
+                            pressPoint = mapToItem(item, mouse.x, mouse.y);
+                            moved = false;
+                            handledDouble = false;
+                        }
+                        onPositionChanged: (mouse) => {
+                            if (!pressed)
+                                return ;
+
+                            const item = root.noteItems[pin.modelData.noteId];
+                            if (!item)
+                                return ;
+
+                            const p = mapToItem(item, mouse.x, mouse.y);
+                            if (!moved) {
+                                if (Math.hypot(p.x - pressPoint.x, p.y - pressPoint.y) <= 4)
+                                    return ;
+
+                                moved = true;
+                            }
+                            root.startAnchorDrag(pin.modelData.id, pin.modelData.noteId, p.x / item.width, p.y / item.height);
+                        }
+                        onReleased: (mouse) => {
+                            if (handledDouble) {
+                                handledDouble = false;
+                                return ;
+                            }
+                            if (moved) {
+                                root.commitAnchorDrag();
+                                moved = false;
+                                return ;
+                            }
+                            if (root.deskMode === "link") {
+                                const item = root.noteItems[pin.modelData.noteId];
+                                if (item)
+                                    root.handleDeskClick(pin.modelData.noteId, pin.modelData.u * item.width, pin.modelData.v * item.height, item.width, item.height);
+
+                            }
+                        }
+                        onDoubleClicked: (mouse) => {
+                            if (moved)
+                                return ;
+
+                            handledDouble = true;
+                            root.deleteAnchor(pin.modelData.id);
+                        }
+                        onCanceled: {
+                            moved = false;
+                            root.cancelAnchorDrag();
+                        }
+                    }
+
+                    DTooltipHost {
+                        text: "Drag to move · Double-click to delete"
+                        target: pin
+                        hoverArea: pinMouse
+                    }
+
+                }
+
+            }
+
+        }
+
+        Item {
+            id: pendingPin
+
+            readonly property var pt: root.anchorPoint(root.pendingAnchor)
+
+            width: 22
+            height: 22
+            x: pt ? pt.x - width / 2 : -100
+            y: pt ? pt.y - height / 2 : -100
+            z: root.topZ() + 3
+            visible: root.pendingAnchor !== null && !!pt
+
+            Rectangle {
+                anchors.fill: parent
+                radius: width / 2
+                color: "transparent"
+                border.width: 2
+                border.color: "#c62828"
+            }
+
+            Rectangle {
+                anchors.centerIn: parent
+                width: 8
+                height: 8
+                radius: 4
+                color: "#b3261e"
+            }
+
+        }
+
         // Preview of a sheet being torn off the stack.
         Sheet {
             visible: root.tearing
@@ -1553,6 +2465,7 @@ Item {
 
         property string icon
         property string tip
+        property bool checked: false
 
         signal clicked()
 
@@ -1564,7 +2477,7 @@ Item {
             anchors.fill: parent
             radius: width / 2
             color: root.ink
-            opacity: area.pressed ? 0.18 : area.containsMouse ? 0.09 : 0
+            opacity: area.pressed ? 0.18 : area.containsMouse ? 0.09 : button.checked ? 0.12 : 0
         }
 
         DIcon {
