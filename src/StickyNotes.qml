@@ -21,7 +21,12 @@ Item {
     property real defaultHeight: 320
     property real minWidth: 220
     property real minHeight: 220
+    property real minDetachedWidth: 180
+    property real minDetachedHeight: 160
+    property real maxAutoWidth: 420
     property var notes: []
+    property var renderedNotes: ({
+    })
     property int current: 0
     property bool ready: false
     property string problem: ""
@@ -49,14 +54,14 @@ Item {
     readonly property real band: Theme.iconSize + Theme.spacingXS
     readonly property real buttonSize: Theme.iconSize + Theme.spacingXXS
     readonly property real margin: Theme.spacingM
-    readonly property real sheetWidth: 240
-    readonly property real sheetHeight: 240
+    readonly property real edgeGap: 6
     readonly property var stackNotes: notes.filter((n) => {
         return !n.detached;
     })
     readonly property var activeNote: stackNotes.length ? stackNotes[Math.max(0, Math.min(current, stackNotes.length - 1))] : null
     readonly property string activeId: activeNote ? activeNote.id : ""
     readonly property string activeText: activeNote ? activeNote.text : ""
+    readonly property bool activeRendered: noteRendered(activeId)
     readonly property bool chrome: hover.hovered || editor.editing
     // Dux's content loader is our parent and carries the widget geometry, which
     // gives the stack's on-screen origin and Dux's own position saving.
@@ -74,11 +79,42 @@ Item {
         const edges = reservedEdges();
         return Qt.rect(startInset(sw - w, edges.left, edges.right), startInset(sh - h, edges.top, edges.bottom), w, h);
     }
+    readonly property real maxDetachedWidth: Math.min(maxAutoWidth, Math.max(minDetachedWidth, workArea.width - 2 * edgeGap))
+    readonly property real maxDetachedHeight: Math.max(minDetachedHeight, workArea.height - 2 * edgeGap)
+    readonly property real activeAutoWidth: Math.max(minDetachedWidth, Math.min(Math.ceil(activeNatural.implicitWidth) + 2 * editor.horizontalPadding, maxDetachedWidth))
+    readonly property real activeAutoHeight: Math.max(minDetachedHeight, Math.min(Math.ceil(activeWrapped.implicitHeight + editor.topPadding + editor.bottomPadding) + 2 * band + Theme.spacingXS, maxDetachedHeight))
 
     function noteById(id) {
         return notes.find((n) => {
             return n.id === id;
         }) || null;
+    }
+
+    function noteRendered(id) {
+        return !!renderedNotes[id];
+    }
+
+    function setRendered(id, value) {
+        if (!id || !!renderedNotes[id] === !!value)
+            return ;
+
+        const next = Object.assign({
+        }, renderedNotes);
+        if (value)
+            next[id] = true;
+        else
+            delete next[id];
+        renderedNotes = next;
+    }
+
+    function toggleStackRender() {
+        const next = !activeRendered;
+        setRendered(activeId, next);
+        if (!next)
+            Qt.callLater(() => {
+            return editor.forceActiveFocus();
+        });
+
     }
 
     // Per-instance settings, falling back to the plugin-wide ones.
@@ -305,7 +341,7 @@ Item {
     // Keep a w×h box inside the work area.
     function clampToArea(x, y, w, h) {
         // A small gap so a tilted sheet's corner doesn't touch a panel.
-        const gap = 6;
+        const gap = edgeGap;
         const a = workArea;
         return Qt.point(Math.max(a.x + gap, Math.min(x, a.x + a.width - w - gap)), Math.max(a.y + gap, Math.min(y, a.y + a.height - h - gap)));
     }
@@ -317,12 +353,11 @@ Item {
         const index = stackNotes.findIndex((n) => {
             return n.id === id;
         });
+        const size = Qt.size(root.activeAutoWidth, root.activeAutoHeight);
         update(id, {
             "detached": true,
-            "x": Math.round(clampToArea(x, y, sheetWidth, sheetHeight).x),
-            "y": Math.round(clampToArea(x, y, sheetWidth, sheetHeight).y),
-            "w": noteById(id).w || sheetWidth,
-            "h": noteById(id).h || sheetHeight,
+            "x": Math.round(clampToArea(x, y, size.width, size.height).x),
+            "y": Math.round(clampToArea(x, y, size.width, size.height).y),
             "z": topZ() + 1
         });
         current = Math.max(0, Math.min(index, stackNotes.length - 1));
@@ -332,7 +367,7 @@ Item {
     function peelBeside(id) {
         // Place the sheet next to the stack, on whichever side has room.
         const right = stackOrigin.x + width + 8;
-        const x = right + sheetWidth <= workArea.x + workArea.width ? right : stackOrigin.x - sheetWidth - 8;
+        const x = right + root.activeAutoWidth <= workArea.x + workArea.width ? right : stackOrigin.x - root.activeAutoWidth - 8;
         detachAt(id, x, stackOrigin.y + margin);
     }
 
@@ -476,6 +511,29 @@ Item {
         id: hover
     }
 
+    // Measures the active note's peeled-sheet size (natural width and height
+    // when wrapped at that width) without depending on the stack's geometry.
+    Text {
+        id: activeNatural
+
+        visible: false
+        text: root.activeText
+        textFormat: root.activeRendered ? Text.MarkdownText : Text.PlainText
+        wrapMode: Text.NoWrap
+        font: editor.font
+    }
+
+    Text {
+        id: activeWrapped
+
+        visible: false
+        text: root.activeText
+        textFormat: root.activeRendered ? Text.MarkdownText : Text.PlainText
+        wrapMode: Text.Wrap
+        width: Math.max(1, root.activeAutoWidth - 2 * editor.horizontalPadding)
+        font: editor.font
+    }
+
     Item {
         id: stack
 
@@ -606,15 +664,26 @@ Item {
                     onClicked: root.addNote("")
                 }
 
+                IconButton {
+                    icon: root.activeRendered ? "edit" : "visibility"
+                    tip: root.activeRendered ? "Edit source (Ctrl+M)" : "Render Markdown (Ctrl+M)"
+                    visible: root.chrome && !!root.activeNote
+                    enabled: root.ready
+                    onClicked: root.toggleStackRender()
+                }
+
             }
 
             DTextEdit {
                 id: editor
 
                 property bool syncing: false
-                property bool editing: false
+                property bool focused: false
+                readonly property bool editing: focused && !root.activeRendered
 
                 enabled: root.ready
+                readOnly: root.activeRendered
+                opacity: root.activeRendered ? 0 : 1
                 backgroundColor: "transparent"
                 borderWidth: 0
                 focusedBorderWidth: 0
@@ -627,7 +696,7 @@ Item {
                 placeholderText: !root.ready ? (root.problem || "Opening notes…") : root.activeNote ? "Write something…" : "Start typing to add a note"
                 keyForwardTargets: [editorKeys]
                 onFocusStateChanged: (hasFocus) => {
-                    return editing = hasFocus;
+                    return focused = hasFocus;
                 }
                 onTextEdited: {
                     if (syncing || !editing)
@@ -650,12 +719,65 @@ Item {
             }
 
             Item {
+                id: stackPreviewArea
+
+                visible: root.activeRendered
+
+                anchors {
+                    fill: parent
+                    topMargin: root.band
+                    bottomMargin: root.band + Theme.spacingS
+                }
+
+                DFlickable {
+                    id: stackPreviewFlick
+
+                    anchors.fill: parent
+                    clip: true
+                    contentWidth: width
+                    contentHeight: Math.max(height, stackPreviewText.implicitHeight + editor.topPadding + editor.bottomPadding)
+
+                    Text {
+                        id: stackPreviewText
+
+                        x: editor.horizontalPadding
+                        y: editor.topPadding
+                        width: Math.max(1, stackPreviewFlick.width - 2 * editor.horizontalPadding)
+                        text: root.activeText
+                        textFormat: Text.MarkdownText
+                        wrapMode: Text.Wrap
+                        font: editor.font
+                        color: root.ink
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        acceptedButtons: Qt.LeftButton
+                        cursorShape: Qt.IBeamCursor
+                        onClicked: {
+                            root.setRendered(root.activeId, false);
+                            Qt.callLater(() => {
+                                return editor.forceActiveFocus();
+                            });
+                        }
+                    }
+
+                }
+
+            }
+
+            Item {
                 id: editorKeys
 
                 Keys.onPressed: (event) => {
                     const ctrl = event.modifiers & Qt.ControlModifier;
-                    if (event.key === Qt.Key_Escape)
+                    if (event.key === Qt.Key_Escape) {
+                        if (!root.activeRendered)
+                            root.setRendered(root.activeId, true);
+
                         editor.setFocus(false);
+                    } else if (ctrl && event.key === Qt.Key_M)
+                        root.toggleStackRender();
                     else if (ctrl && event.key === Qt.Key_N)
                         root.addNote("");
                     else if (ctrl && event.key === Qt.Key_PageUp)
@@ -839,7 +961,7 @@ Item {
                         if (root.tearing) {
                             const p = mapToItem(root, mouse.x, mouse.y);
                             // Hold the torn sheet by its corner, as you'd peel it.
-                            root.tearPos = root.clampToArea(root.stackOrigin.x + p.x - root.sheetWidth + 20, root.stackOrigin.y + p.y - root.sheetHeight + 20, root.sheetWidth, root.sheetHeight);
+                            root.tearPos = root.clampToArea(root.stackOrigin.x + p.x - root.activeAutoWidth + 20, root.stackOrigin.y + p.y - root.activeAutoHeight + 20, root.activeAutoWidth, root.activeAutoHeight);
                         }
                     }
                     onReleased: {
@@ -937,9 +1059,9 @@ Item {
                 required property string modelData
                 readonly property var note: root.noteById(modelData)
                 readonly property string noteText: note ? note.text : ""
-                readonly property bool active: looseHover.hovered || looseEditor.editing || dragging || sizing
+                readonly property bool rendered: root.noteRendered(modelData)
+                readonly property bool active: looseHover.hovered || looseEditor.editing || dragging
                 property bool dragging: false
-                property bool sizing: false
                 property Region hit
 
                 function raise() {
@@ -957,20 +1079,14 @@ Item {
                     y = Qt.binding(() => {
                         return root.clampToArea(note ? note.x : 100, note ? note.y : 100, width, height).y;
                     });
-                    width = Qt.binding(() => {
-                        return note ? (note.w || root.sheetWidth) : root.sheetWidth;
-                    });
-                    height = Qt.binding(() => {
-                        return note ? (note.h || root.sheetHeight) : root.sheetHeight;
-                    });
                 }
 
                 x: root.clampToArea(note ? note.x : 100, note ? note.y : 100, width, height).x
                 y: root.clampToArea(note ? note.x : 100, note ? note.y : 100, width, height).y
-                width: note ? (note.w || root.sheetWidth) : root.sheetWidth
-                height: note ? (note.h || root.sheetHeight) : root.sheetHeight
+                width: Math.max(root.minDetachedWidth, Math.min(Math.ceil(naturalMeasure.implicitWidth) + 2 * looseEditor.horizontalPadding, root.maxDetachedWidth))
+                height: Math.max(root.minDetachedHeight, Math.min(Math.ceil(loose.rendered ? loosePreviewText.implicitHeight + looseEditor.topPadding + looseEditor.bottomPadding : looseEditor.contentHeight + looseEditor.topPadding + looseEditor.bottomPadding) + 2 * root.band + Theme.spacingXS, root.maxDetachedHeight))
                 z: note ? (note.z || 0) : 0
-                rotation: looseEditor.editing || dragging || sizing ? 0 : root.tiltFor(modelData)
+                rotation: looseEditor.editing || dragging ? 0 : root.tiltFor(modelData)
                 scale: dragging ? 1.02 : 1
                 onNoteTextChanged: {
                     if (!looseEditor.editing && looseEditor.text !== noteText) {
@@ -991,6 +1107,16 @@ Item {
 
                 HoverHandler {
                     id: looseHover
+                }
+
+                Text {
+                    id: naturalMeasure
+
+                    visible: false
+                    text: loose.noteText
+                    textFormat: loose.rendered ? Text.MarkdownText : Text.PlainText
+                    wrapMode: Text.NoWrap
+                    font: looseEditor.font
                 }
 
                 Sheet {
@@ -1033,22 +1159,45 @@ Item {
                         }
                     }
 
-                    IconButton {
+                    Row {
                         anchors.right: parent.right
                         anchors.rightMargin: Theme.spacingXS
                         y: (root.band - root.buttonSize) / 2
-                        icon: "stacks"
-                        tip: "Put back on the stack (or drag it there)"
-                        visible: loose.active
-                        onClicked: root.returnToStack(loose.modelData)
+                        spacing: 0
+
+                        IconButton {
+                            icon: "stacks"
+                            tip: "Put back on the stack (or drag it there)"
+                            visible: loose.active
+                            onClicked: root.returnToStack(loose.modelData)
+                        }
+
+                        IconButton {
+                            icon: loose.rendered ? "edit" : "visibility"
+                            tip: loose.rendered ? "Edit source (Ctrl+M)" : "Render Markdown (Ctrl+M)"
+                            visible: loose.active
+                            onClicked: {
+                                const next = !loose.rendered;
+                                root.setRendered(loose.modelData, next);
+                                if (!next)
+                                    Qt.callLater(() => {
+                                    return looseEditor.forceActiveFocus();
+                                });
+
+                            }
+                        }
+
                     }
 
                     DTextEdit {
                         id: looseEditor
 
                         property bool syncing: false
-                        property bool editing: false
+                        property bool focused: false
+                        readonly property bool editing: focused && !loose.rendered
 
+                        readOnly: loose.rendered
+                        opacity: loose.rendered ? 0 : 1
                         backgroundColor: "transparent"
                         borderWidth: 0
                         focusedBorderWidth: 0
@@ -1061,7 +1210,7 @@ Item {
                         placeholderText: "Write something…"
                         keyForwardTargets: [looseKeys]
                         onFocusStateChanged: (hasFocus) => {
-                            editing = hasFocus;
+                            focused = hasFocus;
                             if (hasFocus)
                                 loose.raise();
 
@@ -1083,9 +1232,76 @@ Item {
                     }
 
                     Item {
+                        id: loosePreviewArea
+
+                        visible: loose.rendered
+
+                        anchors {
+                            fill: parent
+                            topMargin: root.band
+                            bottomMargin: root.band + Theme.spacingXS
+                        }
+
+                        DFlickable {
+                            id: loosePreviewFlick
+
+                            anchors.fill: parent
+                            clip: true
+                            contentWidth: width
+                            contentHeight: Math.max(height, loosePreviewText.implicitHeight + looseEditor.topPadding + looseEditor.bottomPadding)
+
+                            Text {
+                                id: loosePreviewText
+
+                                x: looseEditor.horizontalPadding
+                                y: looseEditor.topPadding
+                                width: Math.max(1, loosePreviewFlick.width - 2 * looseEditor.horizontalPadding)
+                                text: loose.noteText
+                                textFormat: Text.MarkdownText
+                                wrapMode: Text.Wrap
+                                font: looseEditor.font
+                                color: root.ink
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                acceptedButtons: Qt.LeftButton
+                                cursorShape: Qt.IBeamCursor
+                                onClicked: {
+                                    root.setRendered(loose.modelData, false);
+                                    Qt.callLater(() => {
+                                        return looseEditor.forceActiveFocus();
+                                    });
+                                }
+                            }
+
+                        }
+
+                    }
+
+                    Item {
                         id: looseKeys
 
-                        Keys.onEscapePressed: looseEditor.setFocus(false)
+                        Keys.onPressed: (event) => {
+                            const ctrl = event.modifiers & Qt.ControlModifier;
+                            if (event.key === Qt.Key_Escape) {
+                                if (!loose.rendered)
+                                    root.setRendered(loose.modelData, true);
+
+                                looseEditor.setFocus(false);
+                            } else if (ctrl && event.key === Qt.Key_M) {
+                                const next = !loose.rendered;
+                                root.setRendered(loose.modelData, next);
+                                if (!next)
+                                    Qt.callLater(() => {
+                                    return looseEditor.forceActiveFocus();
+                                });
+
+                            } else {
+                                return ;
+                            }
+                            event.accepted = true;
+                        }
                     }
 
                     Row {
@@ -1131,46 +1347,6 @@ Item {
 
                     }
 
-                    MouseArea {
-                        property point pressAt
-                        property size startSize
-
-                        anchors.right: parent.right
-                        anchors.bottom: parent.bottom
-                        width: Theme.iconSizeSmall + Theme.spacingXXS
-                        height: width
-                        cursorShape: Qt.SizeFDiagCursor
-                        onPressed: (mouse) => {
-                            pressAt = mapToItem(loose.parent, mouse.x, mouse.y);
-                            startSize = Qt.size(loose.width, loose.height);
-                            loose.sizing = true;
-                            loose.raise();
-                        }
-                        onPositionChanged: (mouse) => {
-                            const p = mapToItem(loose.parent, mouse.x, mouse.y);
-                            loose.width = Math.max(180, Math.min(startSize.width + p.x - pressAt.x, root.workArea.x + root.workArea.width - loose.x));
-                            loose.height = Math.max(160, Math.min(startSize.height + p.y - pressAt.y, root.workArea.y + root.workArea.height - loose.y));
-                        }
-                        onReleased: {
-                            loose.sizing = false;
-                            root.update(loose.modelData, {
-                                "w": Math.round(loose.width),
-                                "h": Math.round(loose.height)
-                            });
-                            loose.rebind();
-                        }
-
-                        DIcon {
-                            anchors.centerIn: parent
-                            visible: loose.active
-                            name: "south_east"
-                            size: Theme.iconSizeSmall
-                            color: root.ink
-                            opacity: 0.35
-                        }
-
-                    }
-
                 }
 
                 hit: Region {
@@ -1202,8 +1378,8 @@ Item {
             x: root.tearPos.x
             y: root.tearPos.y
             z: 100000
-            width: root.sheetWidth
-            height: root.sheetHeight
+            width: root.activeAutoWidth
+            height: root.activeAutoHeight
             rotation: -1.5
             lifted: true
             paper: root.activeNote ? root.activeNote.color : root.colors[0]

@@ -8,7 +8,9 @@ A desktop stack of paper notes. Click the sheet and start typing; an empty stack
 - **Bottom row**: paper color, font (handwriting, your shell font, or your monospace font), and delete. Deleting shows **Undo** for a few seconds instead of asking for confirmation.
 - **Folded corner**: drag it to peel the top sheet off and drop it anywhere on the desktop, or click it to place the sheet beside the stack.
 
-Peeled sheets sit on the desktop and are edited directly by clicking. Drag a sheet's top band to move it, drag its bottom-right corner to resize it, and drop it on the stack (or press the stack icon) to put it back. Escape leaves the editor. Edits save automatically.
+Peeled sheets sit on the desktop, size themselves to fit their content, and are edited directly by clicking. Drag a sheet's top band to move it, and drop it on the stack (or press the stack icon) to put it back. Escape leaves the editor. Edits save automatically.
+
+A note is stored as plain text. The eye button on the top band (or Ctrl+M) renders it as Markdown (headings, emphasis, lists, task lists, tables, code blocks and links); click the rendered sheet to edit its source, and Escape returns to the rendered view. The stack keeps the size configured in Dux; only peeled sheets auto-size.
 
 ## Installation
 
