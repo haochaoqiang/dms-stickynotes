@@ -39,7 +39,7 @@ reads nor writes them; they stay in existing files untouched.
 - height = `text height + 2 * band + Theme.spacingXS + topPadding + bottomPadding`,
   clamped to `[minDetachedHeight=160, workArea.height - 2 * edgeGap]`;
 - source-mode text height comes from `looseEditor.contentHeight`; rendered-mode height
-  comes from the preview `Text.implicitHeight`;
+  comes from the preview `TextEdit.contentHeight`;
 - natural line width is measured by a hidden `Text` with `wrapMode: Text.NoWrap`,
   `font: looseEditor.font`, and the same `textFormat` as the current view mode.
 
@@ -53,16 +53,57 @@ use the old fixed 240 constants: `detachAt`, `peelBeside` and the tear preview u
 **Known behavior**: switching a note between source and rendered view can change its
 size once because the two layouts differ; that is expected.
 
-## Markdown rendering is a separate read-only preview
+## Markdown rendering is a separate preview
 
 **Rule**: keep the source `DTextEdit` in `TextEdit.PlainText`. Do not switch an
-editable `TextEdit` to `TextEdit.MarkdownText`; render with a separate read-only
-`DFlickable` + `Text { textFormat: Text.MarkdownText }` layer (`stackPreviewArea` for
-the stack, `loosePreviewArea` for a peeled note).
+editable `DTextEdit` to `TextEdit.MarkdownText`; render with a separate preview
+`TextEdit { textFormat: TextEdit.MarkdownText }` inside the `DFlickable`
+(`stackPreviewArea` for the stack, `loosePreviewArea` for a peeled note).
 
-**Why**: Qt explicitly does not support typing Markdown formatting in WYSIWYG mode,
-and switching `textFormat` goes through `toMarkdown()`, which can normalize the source
-text. A separate preview never touches the stored text.
+**Preview must stay editable but unfocused**: Qt only toggles checkboxes when the
+`TextEdit` is not `readOnly` (verified: `readOnly: true` ignores checkbox clicks), and
+typing Markdown in WYSIWYG mode is unsupported. Set `activeFocusOnPress: false`,
+`activeFocusOnTab: false`, `selectByMouse: false` and never call `forceActiveFocus()`
+on the preview. Clicking a checkbox then toggles it without stealing focus; typing
+cannot reach the rendered document.
+
+**Cursor**: do not attach a cursor-shape `HoverHandler` to the preview `TextEdit`,
+and **do** keep a no-op `onLinkHovered` handler on it. Qt's `TextEdit` only forwards
+hover events to its text control when the `linkHovered` signal has a handler
+(`QQuickTextEdit::hoverMoveEvent` checks `isLinkHoveredConnected()`); the control then
+emits `markerHovered` for task-list markers, and `q_markerHovered` sets
+`PointingHandCursor` over a checkbox and restores the default cursor when leaving
+(`QQuickTextEditPrivate::updateMouseCursorShape`: I-beam for an editable non-readOnly
+preview, arrow when readOnly and `selectByMouse` is false). Without the handler the
+preview stays I-beam everywhere even after removing the HoverHandler. Normal text
+keeps the I-beam cursor, which is appropriate because clicking it enters source
+editing.
+
+**Clickable checkboxes** (`taskStates`, `changedTaskIndex`, `toggleTaskAt`,
+`syncStackPreview`, loose `syncPreview`):
+
+- a `TapHandler` directly on the preview `TextEdit` fires for any click on the text;
+  a `MouseArea` **behind** the `TextEdit` (declared first, inside the Flickable)
+  handles clicks on blank space/padding and enters source edit;
+- reading `TextEdit.text` in MarkdownText mode returns `toMarkdown()` output, which
+  normalizes the document (adds trailing newlines, may reflow soft breaks). **Never**
+  compare `previewText.text !== noteText` to detect a checkbox toggle;
+- keep a `baselineStates` snapshot (`taskStates(previewText.text)`) updated on every
+  preview sync; after a click use `changedTaskIndex(baselineStates, taskStates(text))`
+  to detect whether a checkbox flipped; if so, update the note with
+  `toggleTaskAt(originalSource, index)` so only that one `[ ]`/`[x]` character changes.
+  If source/preview task-marker counts disagree, fall back to the preview's toggled
+  Markdown text;
+- sync preview text + baseline when rendered becomes true and whenever the note text
+  changes while rendered (stack: `onActiveIdChanged`/`onActiveTextChanged`/
+  `onActiveRenderedChanged`; loose: `onRenderedChanged`/`onNoteTextChanged`);
+- no checkbox state change on tap → `setRendered(id, false)` then
+  `Qt.callLater(() => editor.forceActiveFocus())` (do not force focus before the
+  bindings update).
+
+**Why**: a separate preview never touches the stored source. The baseline diff is
+needed because Qt's Markdown text round-trip is lossy/normalizing; the targeted
+`toggleTaskAt` then preserves the user's original formatting.
 
 **Supported rendering**: Qt 6.12 `MarkdownText` covers CommonMark plus GitHub tables
 and task lists (headings, emphasis, strikethrough, inline code, lists, blockquotes,
@@ -79,18 +120,16 @@ that is Qt's built-in look; do not build a custom renderer for it.
 - render mode sets the source editor `readOnly: true` and `opacity: 0` instead of
   `visible: false`, so focus (and `Ctrl+M` forwarding through `keyForwardTargets`)
   survives the toggle; `editing` is `focused && !rendered`;
-- the preview is click-to-edit with a `MouseArea` **inside** the `DFlickable`; a
-  `TapHandler` on the Flickable's parent missed taps when the Flickable handled the
-  press (verified on Qt 5.15). MouseArea-inside-Flickable keeps click, wheel scrolling
-  and drag-flick all working (drag does not emit `clicked`);
-- click handler: `setRendered(id, false)` then
-  `Qt.callLater(() => editor.forceActiveFocus())`; do not force focus before the
-  bindings update;
+- the preview `TextEdit` sits on top of the click-to-edit `MouseArea` inside the
+  `DFlickable`; a `TapHandler` on the Flickable's parent missed taps when the
+  Flickable handled the press (verified on Qt 5.15), while a `TapHandler` on the
+  `TextEdit` itself fires for checkbox and text clicks (verified together with
+  behind-`MouseArea` click, wheel and drag-flick scrolling);
 - `Esc` returns to render mode and drops focus; in render mode `Esc` only drops focus;
 - `onTextEdited` is ignored while rendered; programmatic text sync keeps the existing
   `syncing` guard;
-- rendered view is read-only: links do not navigate and task checkboxes are not
-  toggled (click enters edit; edit `- [x]` in source).
+- links do not navigate in rendered mode (click enters edit); task checkboxes are the
+  exception and toggle without entering edit.
 
 **Do not** auto-switch modes on focus loss: the desk layer's keyboard focus is
 on-demand (and drops to `None` during screenshots), which would flip views
@@ -107,8 +146,12 @@ preview, and leaving edit is `Esc`.
 - New QML files require restarting the DMS shell (`systemctl --user restart dms`) —
   Dux caches plugin folders (per `AGENTS.md`).
 - Offscreen checks used here: Qt 5.15 `qmltestrunner` (Flickable/MouseArea click,
-  wheel, drag; readOnly focus + `Ctrl+M`; `opacity: 0` focus retention) and Qt 6.12
-  `qml6` with `QT_QPA_PLATFORM=offscreen` (MarkdownText `implicitWidth` /
+  wheel, drag; readOnly focus + `Ctrl+M`; `opacity: 0` focus retention; MarkdownText
+  `TextEdit` checkbox clicks: an unfocused editable `TextEdit` with
+  `activeFocusOnPress: false` toggles checkboxes without taking focus, `TapHandler`
+  fires, a behind `MouseArea` catches blank-space clicks, and `readOnly: true`
+  disables checkbox clicks; `TextEdit.text` round-trip normalization confirmed) and
+  Qt 6.12 `qml6` with `QT_QPA_PLATFORM=offscreen` (MarkdownText `implicitWidth` /
   `implicitHeight`, auto-size binding chain without loops). Run with
   `QT_FORCE_STDERR_LOGGING=1` so `console.log` appears.
 - Locked desktop: `dms screenshot output ...` captures the lock screen only. Verify

@@ -117,6 +117,41 @@ Item {
 
     }
 
+    function taskStates(text) {
+        const states = [];
+        const re = /^[ \t]*[-*+][ \t]+\[([ xX])\]/gm;
+        let match;
+        while ((match = re.exec(text || "")) !== null)states.push(match[1] !== " ")
+        return states;
+    }
+
+    function changedTaskIndex(before, after) {
+        if (before.length !== after.length)
+            return -1;
+
+        for (let i = 0; i < before.length; i++) {
+            if (before[i] !== after[i])
+                return i;
+
+        }
+        return -1;
+    }
+
+    function toggleTaskAt(text, index) {
+        let count = 0;
+        return (text || "").replace(/^([ \t]*[-*+][ \t]+)\[([ xX])\]/gm, (match, prefix, mark) => {
+            if (count++ !== index)
+                return match;
+
+            return prefix + "[" + (mark === " " ? "x" : " ") + "]";
+        });
+    }
+
+    function syncStackPreview() {
+        stackPreviewText.text = activeText;
+        stackPreviewText.baselineStates = taskStates(stackPreviewText.text);
+    }
+
     // Per-instance settings, falling back to the plugin-wide ones.
     function setting(key, fallback) {
         void instanceData;
@@ -399,11 +434,24 @@ Item {
         editor.syncing = false;
     }
 
-    onActiveIdChanged: syncEditor()
+    onActiveIdChanged: {
+        syncEditor();
+        if (activeRendered)
+            syncStackPreview();
+
+    }
+    onActiveRenderedChanged: {
+        if (activeRendered)
+            syncStackPreview();
+
+    }
     onNotesFolderChanged: openStore()
     onActiveTextChanged: {
         if (!editor.editing && editor.text !== activeText)
             syncEditor();
+
+        if (activeRendered)
+            syncStackPreview();
 
     }
     onNotesChanged: {
@@ -735,20 +783,7 @@ Item {
                     anchors.fill: parent
                     clip: true
                     contentWidth: width
-                    contentHeight: Math.max(height, stackPreviewText.implicitHeight + editor.topPadding + editor.bottomPadding)
-
-                    Text {
-                        id: stackPreviewText
-
-                        x: editor.horizontalPadding
-                        y: editor.topPadding
-                        width: Math.max(1, stackPreviewFlick.width - 2 * editor.horizontalPadding)
-                        text: root.activeText
-                        textFormat: Text.MarkdownText
-                        wrapMode: Text.Wrap
-                        font: editor.font
-                        color: root.ink
-                    }
+                    contentHeight: Math.max(height, stackPreviewText.contentHeight + editor.topPadding + editor.bottomPadding)
 
                     MouseArea {
                         anchors.fill: parent
@@ -760,6 +795,52 @@ Item {
                                 return editor.forceActiveFocus();
                             });
                         }
+                    }
+
+                    TextEdit {
+                        id: stackPreviewText
+
+                        property var baselineStates: []
+
+                        x: editor.horizontalPadding
+                        y: editor.topPadding
+                        width: Math.max(1, stackPreviewFlick.width - 2 * editor.horizontalPadding)
+                        textFormat: TextEdit.MarkdownText
+                        wrapMode: TextEdit.Wrap
+                        font: editor.font
+                        color: root.ink
+                        activeFocusOnPress: false
+                        activeFocusOnTab: false
+                        selectByMouse: false
+                        // Qt only forwards hover events to its text control when
+                        // linkHovered has a handler; that is what enables the
+                        // pointer cursor over task-list checkboxes.
+                        onLinkHovered: (link) => {
+                        }
+
+                        TapHandler {
+                            onTapped: Qt.callLater(() => {
+                                const states = root.taskStates(stackPreviewText.text);
+                                const index = root.changedTaskIndex(stackPreviewText.baselineStates, states);
+                                if (index >= 0) {
+                                    const sourceStates = root.taskStates(root.activeText);
+                                    if (sourceStates.length === stackPreviewText.baselineStates.length)
+                                        root.update(root.activeId, {
+                                        "text": root.toggleTaskAt(root.activeText, index)
+                                    });
+                                    else
+                                        root.update(root.activeId, {
+                                        "text": stackPreviewText.text
+                                    });
+                                } else {
+                                    root.setRendered(root.activeId, false);
+                                    Qt.callLater(() => {
+                                        return editor.forceActiveFocus();
+                                    });
+                                }
+                            })
+                        }
+
                     }
 
                 }
@@ -1081,24 +1162,40 @@ Item {
                     });
                 }
 
+                function syncPreview() {
+                    loosePreviewText.text = loose.noteText;
+                    loosePreviewText.baselineStates = root.taskStates(loosePreviewText.text);
+                }
+
                 x: root.clampToArea(note ? note.x : 100, note ? note.y : 100, width, height).x
                 y: root.clampToArea(note ? note.x : 100, note ? note.y : 100, width, height).y
                 width: Math.max(root.minDetachedWidth, Math.min(Math.ceil(naturalMeasure.implicitWidth) + 2 * looseEditor.horizontalPadding, root.maxDetachedWidth))
-                height: Math.max(root.minDetachedHeight, Math.min(Math.ceil(loose.rendered ? loosePreviewText.implicitHeight + looseEditor.topPadding + looseEditor.bottomPadding : looseEditor.contentHeight + looseEditor.topPadding + looseEditor.bottomPadding) + 2 * root.band + Theme.spacingXS, root.maxDetachedHeight))
+                height: Math.max(root.minDetachedHeight, Math.min(Math.ceil(loose.rendered ? loosePreviewText.contentHeight + looseEditor.topPadding + looseEditor.bottomPadding : looseEditor.contentHeight + looseEditor.topPadding + looseEditor.bottomPadding) + 2 * root.band + Theme.spacingXS, root.maxDetachedHeight))
                 z: note ? (note.z || 0) : 0
                 rotation: looseEditor.editing || dragging ? 0 : root.tiltFor(modelData)
                 scale: dragging ? 1.02 : 1
+                onRenderedChanged: {
+                    if (rendered)
+                        syncPreview();
+
+                }
                 onNoteTextChanged: {
                     if (!looseEditor.editing && looseEditor.text !== noteText) {
                         looseEditor.syncing = true;
                         looseEditor.text = noteText;
                         looseEditor.syncing = false;
                     }
+                    if (rendered)
+                        syncPreview();
+
                 }
                 Component.onCompleted: {
                     looseEditor.syncing = true;
                     looseEditor.text = noteText;
                     looseEditor.syncing = false;
+                    if (rendered)
+                        syncPreview();
+
                     root.hitRegions = root.hitRegions.concat([hit]);
                 }
                 Component.onDestruction: root.hitRegions = root.hitRegions.filter((r) => {
@@ -1248,20 +1345,7 @@ Item {
                             anchors.fill: parent
                             clip: true
                             contentWidth: width
-                            contentHeight: Math.max(height, loosePreviewText.implicitHeight + looseEditor.topPadding + looseEditor.bottomPadding)
-
-                            Text {
-                                id: loosePreviewText
-
-                                x: looseEditor.horizontalPadding
-                                y: looseEditor.topPadding
-                                width: Math.max(1, loosePreviewFlick.width - 2 * looseEditor.horizontalPadding)
-                                text: loose.noteText
-                                textFormat: Text.MarkdownText
-                                wrapMode: Text.Wrap
-                                font: looseEditor.font
-                                color: root.ink
-                            }
+                            contentHeight: Math.max(height, loosePreviewText.contentHeight + looseEditor.topPadding + looseEditor.bottomPadding)
 
                             MouseArea {
                                 anchors.fill: parent
@@ -1273,6 +1357,52 @@ Item {
                                         return looseEditor.forceActiveFocus();
                                     });
                                 }
+                            }
+
+                            TextEdit {
+                                id: loosePreviewText
+
+                                property var baselineStates: []
+
+                                x: looseEditor.horizontalPadding
+                                y: looseEditor.topPadding
+                                width: Math.max(1, loosePreviewFlick.width - 2 * looseEditor.horizontalPadding)
+                                textFormat: TextEdit.MarkdownText
+                                wrapMode: TextEdit.Wrap
+                                font: looseEditor.font
+                                color: root.ink
+                                activeFocusOnPress: false
+                                activeFocusOnTab: false
+                                selectByMouse: false
+                                // Qt only forwards hover events to its text control when
+                                // linkHovered has a handler; that is what enables the
+                                // pointer cursor over task-list checkboxes.
+                                onLinkHovered: (link) => {
+                                }
+
+                                TapHandler {
+                                    onTapped: Qt.callLater(() => {
+                                        const states = root.taskStates(loosePreviewText.text);
+                                        const index = root.changedTaskIndex(loosePreviewText.baselineStates, states);
+                                        if (index >= 0) {
+                                            const sourceStates = root.taskStates(loose.noteText);
+                                            if (sourceStates.length === loosePreviewText.baselineStates.length)
+                                                root.update(loose.modelData, {
+                                                "text": root.toggleTaskAt(loose.noteText, index)
+                                            });
+                                            else
+                                                root.update(loose.modelData, {
+                                                "text": loosePreviewText.text
+                                            });
+                                        } else {
+                                            root.setRendered(loose.modelData, false);
+                                            Qt.callLater(() => {
+                                                return looseEditor.forceActiveFocus();
+                                            });
+                                        }
+                                    })
+                                }
+
                             }
 
                         }
