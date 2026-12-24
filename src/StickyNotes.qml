@@ -37,7 +37,6 @@ Item {
     property var hitRegions: []
     property var noteItems: ({
     })
-    property string deskMode: ""
     property var pendingAnchor: null
     property var dragAnchor: null
     property var linkModels: []
@@ -373,23 +372,10 @@ Item {
         return best;
     }
 
-    function toggleDeskMode(mode) {
-        const next = deskMode === mode ? "" : mode;
-        deskMode = next;
-        pendingAnchor = null;
-        dragAnchor = null;
-        if (next)
-            Qt.callLater(() => {
-            return deskKeyCatcher.forceActiveFocus();
-        });
-
-    }
-
-    function exitDeskMode() {
-        if (deskMode === "" && !pendingAnchor && !dragAnchor)
+    function cancelPendingAnchor() {
+        if (!pendingAnchor && !dragAnchor)
             return ;
 
-        deskMode = "";
         pendingAnchor = null;
         dragAnchor = null;
     }
@@ -457,7 +443,7 @@ Item {
     }
 
     function handleDeskClick(noteId, x, y, w, h) {
-        if (deskMode !== "link" || !w || !h)
+        if (!w || !h)
             return ;
 
         const u = Math.max(0, Math.min(1, x / w));
@@ -484,6 +470,11 @@ Item {
         };
         if (!pendingAnchor) {
             pendingAnchor = target;
+            Qt.callLater(() => {
+                if (root.pendingAnchor)
+                    deskKeyCatcher.forceActiveFocus();
+
+            });
             return ;
         }
         commitLink(pendingAnchor, target);
@@ -1457,8 +1448,8 @@ Item {
                 id: editorKeys
 
                 Keys.onPressed: (event) => {
-                    if (root.deskMode !== "" || root.pendingAnchor) {
-                        root.exitDeskMode();
+                    if (root.pendingAnchor) {
+                        root.cancelPendingAnchor();
                         event.accepted = true;
                         return ;
                     }
@@ -1907,14 +1898,6 @@ Item {
                             }
                         }
 
-                        IconButton {
-                            icon: "link"
-                            tip: root.deskMode === "link" ? "Exit connect mode (Esc)" : "Connect notes (click two points)"
-                            visible: loose.active
-                            checked: root.deskMode === "link"
-                            onClicked: root.toggleDeskMode("link")
-                        }
-
                     }
 
                     DTextEdit {
@@ -2044,8 +2027,8 @@ Item {
                         id: looseKeys
 
                         Keys.onPressed: (event) => {
-                            if (root.deskMode !== "" || root.pendingAnchor) {
-                                root.exitDeskMode();
+                            if (root.pendingAnchor) {
+                                root.cancelPendingAnchor();
                                 event.accepted = true;
                                 return ;
                             }
@@ -2070,21 +2053,20 @@ Item {
                         }
                     }
 
-                    MouseArea {
-                        id: modeOverlay
-
-                        visible: root.deskMode === "link"
-                        enabled: visible
-                        acceptedButtons: Qt.LeftButton
-                        hoverEnabled: true
-                        cursorShape: Qt.CrossCursor
-                        onClicked: (mouse) => {
-                            root.handleDeskClick(loose.modelData, mouse.x, mouse.y + root.band, loose.width, loose.height);
-                        }
+                    Item {
+                        id: middleOverlay
 
                         anchors {
                             fill: parent
                             topMargin: root.band
+                            bottomMargin: root.band + Theme.spacingXS
+                        }
+
+                        TapHandler {
+                            acceptedButtons: Qt.MiddleButton
+                            onTapped: (point) => {
+                                root.handleDeskClick(loose.modelData, point.position.x, point.position.y + root.band, loose.width, loose.height);
+                            }
                         }
 
                     }
@@ -2161,8 +2143,8 @@ Item {
             id: deskKeyCatcher
 
             anchors.fill: parent
-            focus: root.deskMode !== ""
-            Keys.onEscapePressed: root.exitDeskMode()
+            focus: root.pendingAnchor !== null
+            Keys.onEscapePressed: root.cancelPendingAnchor()
         }
 
         Item {
@@ -2315,7 +2297,7 @@ Item {
                         anchors.fill: parent
                         hoverEnabled: true
                         acceptedButtons: Qt.LeftButton
-                        cursorShape: root.dragAnchor && root.dragAnchor.id === pin.modelData.id ? Qt.ClosedHandCursor : root.deskMode === "link" ? Qt.PointingHandCursor : Qt.OpenHandCursor
+                        cursorShape: root.dragAnchor && root.dragAnchor.id === pin.modelData.id ? Qt.ClosedHandCursor : Qt.PointingHandCursor
                         onPressed: (mouse) => {
                             const item = root.noteItems[pin.modelData.noteId];
                             if (!item)
@@ -2352,12 +2334,10 @@ Item {
                                 moved = false;
                                 return ;
                             }
-                            if (root.deskMode === "link") {
-                                const item = root.noteItems[pin.modelData.noteId];
-                                if (item)
-                                    root.handleDeskClick(pin.modelData.noteId, pin.modelData.u * item.width, pin.modelData.v * item.height, item.width, item.height);
+                            const item = root.noteItems[pin.modelData.noteId];
+                            if (item)
+                                root.handleDeskClick(pin.modelData.noteId, pin.modelData.u * item.width, pin.modelData.v * item.height, item.width, item.height);
 
-                            }
                         }
                         onDoubleClicked: (mouse) => {
                             if (moved)
@@ -2372,8 +2352,18 @@ Item {
                         }
                     }
 
+                    TapHandler {
+                        acceptedButtons: Qt.MiddleButton
+                        onTapped: {
+                            const item = root.noteItems[pin.modelData.noteId];
+                            if (item)
+                                root.handleDeskClick(pin.modelData.noteId, pin.modelData.u * item.width, pin.modelData.v * item.height, item.width, item.height);
+
+                        }
+                    }
+
                     DTooltipHost {
-                        text: "Drag to move · Double-click to delete"
+                        text: "Drag to move · Click to connect · Double-click to delete"
                         target: pin
                         hoverArea: pinMouse
                     }
@@ -2465,7 +2455,6 @@ Item {
 
         property string icon
         property string tip
-        property bool checked: false
 
         signal clicked()
 
@@ -2477,7 +2466,7 @@ Item {
             anchors.fill: parent
             radius: width / 2
             color: root.ink
-            opacity: area.pressed ? 0.18 : area.containsMouse ? 0.09 : button.checked ? 0.12 : 0
+            opacity: area.pressed ? 0.18 : area.containsMouse ? 0.09 : 0
         }
 
         DIcon {

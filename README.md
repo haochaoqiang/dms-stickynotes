@@ -12,7 +12,7 @@ Peeled sheets sit on the desktop, size themselves to fit their content, and are 
 
 A note is stored as plain text. The eye button on the top band (or Ctrl+M) renders it as Markdown (headings, emphasis, lists, task lists, tables, code blocks and links). In the rendered view, click a task-list checkbox to toggle it; click anywhere else on the rendered sheet to edit its source, and Escape returns to the rendered view. The stack keeps the size configured in Dux; only peeled sheets auto-size.
 
-Peeled notes can be tied together with red strings. Press the link button in a peeled note's top band to enter connect mode: click a point on a note, then a point on another peeled note to tie a string; the mode stays active for more strings, clicking an existing pin reuses it, and Escape leaves the mode. Drag a pin to move that endpoint on its note; double-click a pin to remove it, its strings, and any endpoints left without strings. Strings sag with a slight sway and follow the notes while dragged. Connections belong to peeled notes only.
+Peeled notes can be tied together with red strings. Middle-click a point on a peeled note to start a pin, then middle-click another point (on the same or another peeled note) to tie a string; middle-clicking an existing pin reuses it, and Escape (or middle-clicking the pending pin again) cancels the pending endpoint. Left-clicking an existing pin selects it for the same pairing. Drag a pin to move that endpoint on its note; double-click a pin to remove it, its strings, and any endpoints left without strings. Strings sag with a slight sway and follow the notes while dragged. Connections belong to peeled notes only.
 
 ## Installation
 

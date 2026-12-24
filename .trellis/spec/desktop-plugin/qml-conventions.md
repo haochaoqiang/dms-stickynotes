@@ -139,7 +139,7 @@ preview, and leaving edit is `Esc`.
 ## Note connections (red strings)
 
 **Rule** (`src/StickyNotes.qml`; `cloneGraphNotes`, `pruneGraph`, `refreshLinkModels`,
-`anchorPoint`, `nearestAnchor`, `toggleDeskMode`, `exitDeskMode`, `startAnchorDrag`,
+`anchorPoint`, `nearestAnchor`, `cancelPendingAnchor`, `startAnchorDrag`,
 `cancelAnchorDrag`, `commitAnchorDrag`, `handleDeskClick`, `commitLink`, `deleteAnchor`,
 `kickSwings`, `stepSwing`, `ropeCurve`):
 
@@ -158,25 +158,41 @@ preview, and leaving edit is `Esc`.
   fields. Every persisted anchor must have >=1 link. A transient pending anchor is
   never persisted. Deleting a note leaves dormant links so existing Undo restores the
   note and its strings; next load prunes leftovers.
-- Modes (`deskMode`: `"" | "link"`) are transient and global per widget. The top band
-  of detached notes has one link `IconButton` (checked tint); the separate
-  delete-endpoint mode/button was removed. In connect mode a `MouseArea` overlay
-  (inside the Sheet, below the top band and bottom toolbar Row,
-  `visible: deskMode === "link"`, crosshair cursor) intercepts note-content clicks and
-  calls `handleDeskClick(noteId, x, y + root.band, width, height)`; normal
-  edit/checkbox clicks are blocked until the mode exits. `Esc` exits through
-  `deskKeyCatcher` (focused on mode entry via `forceActiveFocus`) and the
-  `editorKeys`/`looseKeys` guards; exiting clears pending and any drag override.
-- Link mode is continuous: first click selects an existing anchor (12px local hit
-  tolerance in `nearestAnchor`, which searches only `pinModels` so hidden dormant pins
-  are not hit) or creates a transient pending anchor; second click selects/creates
-  the other anchor and commits a link, pending clears, mode stays.
-  Clicking the pending anchor again cancels; self-links and duplicate links (either
-  direction) are rejected; `Esc` clears pending and exits. `commitLink` updates the
-  whole notes array once (`notes = next; saveTimer.restart()`).
-- Pins are interactive (20x20 hit Item with the 12px dot centered; a `MouseArea` fills
-  the item, plus `DTooltipHost` "Drag to move · Double-click to delete"; cursor open
-  hand in normal mode, pointing hand in link mode, closed hand while dragged):
+- There is no connect/delete mode or top-band link button (`deskMode`,
+  `toggleDeskMode`, `exitDeskMode`, `modeOverlay` removed; detached top band is stacks
+  + eye only). Link progress is only the transient `pendingAnchor` (never persisted).
+  `cancelPendingAnchor()` clears `pendingAnchor` and any `dragAnchor`; `Esc` calls it
+  via `deskKeyCatcher` (`focus: root.pendingAnchor !== null`,
+  `Keys.onEscapePressed`) and the `editorKeys`/`looseKeys` guards. Setting a new
+  pending anchor requests `deskKeyCatcher.forceActiveFocus()` with `Qt.callLater`,
+  guarded by pending still being set (same Esc support the old mode entry gave).
+- Middle-click input: each detached Sheet has an invisible content-area `Item`
+  (`middleOverlay`, `anchors.fill` with `topMargin: root.band`,
+  `bottomMargin: root.band + Theme.spacingXS`) holding a
+  `TapHandler { acceptedButtons: Qt.MiddleButton }`; `onTapped(point)` calls
+  `handleDeskClick(noteId, point.position.x, point.position.y + root.band, width, height)`.
+  A plain Item + TapHandler (not a MouseArea) is deliberate: Qt 6.12 offscreen probes
+  confirmed left clicks pass through to the editor/preview/checkbox, middle clicks
+  report overlay-local coordinates, the TapHandler sets no cursor (I-beam/checkbox
+  pointing-hand preserved), and Flickable drag + wheel scrolling still work. Each pin
+  Item also has `TapHandler { acceptedButtons: Qt.MiddleButton }` calling
+  `handleDeskClick` at the anchor's own local point (`u * width`, `v * height`); the
+  probe showed middle-clicking a pin fires only the pin TapHandler (no overlay
+  double-fire) while left clicks still reach the pin MouseArea. Middle clicks on the
+  top band/bottom toolbar do not create endpoints (overlay margins).
+- `handleDeskClick(noteId, x, y, w, h)` is mode-free: if `!w || !h` return; if pending
+  is on this note within 12px of the local point, cancel pending (clear and return);
+  else `hit = nearestAnchor(noteId, x, y, w, h)` (12px local tolerance over `pinModels`
+  only, so hidden dormant pins are not hit) and target is the existing pin descriptor
+  or a transient `{id:"", noteId, u, v}` (u/v clamped 0..1); no pending → set pending
+  + focus request; else `commitLink(pending, target)` (clears pending, rejects
+  self/duplicate links either direction, appends the link once, updates the whole
+  notes array and restarts saveTimer). Consecutive middle clicks form pairs: click A
+  then B creates the link and clears pending; the next click starts a new pair.
+- Pins are interactive (20x20 hit Item with the 12px dot centered; a `MouseArea` for
+  left button drag/click/double-click plus a middle-button `TapHandler`;
+  `DTooltipHost` "Drag to move · Click to connect · Double-click to delete";
+  pointing-hand cursor on hover, closed hand while dragged):
   - drag: `onPressed` records `mapToItem(noteItem, mouse.x, mouse.y)`; `onPositionChanged`
     only while `pressed`, maps the pointer into the note item, and once movement > 4px
     calls `startAnchorDrag(anchorId, noteId, p.x / item.width, p.y / item.height)`
@@ -192,17 +208,16 @@ preview, and leaving edit is `Esc`.
     `pendingAnchor` if it referenced that anchor, assigns `notes = next` and restarts
     the save timer; unchanged coordinates cause no notes write. `deleteAnchor` clears
     `dragAnchor`/`pendingAnchor` if they match the deleted id.
-  - click vs double-click: `onReleased` without movement is a plain click — no-op in
-    normal mode (it only consumes the 20px hit area), and in link mode it calls
+  - click vs double-click: `onReleased` without movement always (no mode check) calls
     `handleDeskClick` at the anchor's local point (`modelData.u * width`,
-    `modelData.v * height`) so pin clicks keep the select/cancel/connect behavior
-    (pin MouseArea sits above the note overlay). `onDoubleClicked` calls
-    `deleteAnchor(modelData.id)` (removes the pin, all links referencing it across
-    notes, and prunes anchors left with zero links, in one notes update). Qt emits
+    `modelData.v * height`) — so left-click pin A then pin B selects/commits/cancels
+    like clicking the same points, and on a pending pin it cancels. `onDoubleClicked`
+    calls `deleteAnchor(modelData.id)` (removes the pin, all links referencing it
+    across notes, prunes anchors left with zero links, one notes update). Qt emits
     first click pressed/released/clicked, then doubleClicked on the second press and a
-    second release; a `handledDouble` flag in `onReleased` ignores that second release
-    so it cannot run the click logic again. In link mode the first click of a double
-    click may briefly perform the normal single-click action before the delete.
+    second release `released` without `clicked`; `handledDouble` in `onReleased`
+    ignores that second release. A double-click's first click may briefly perform the
+    normal single-click action before the deletion.
 - Rendering: `anchorPoint(anchor)` maps normalised coords through the live note item's
   `x/y/width/height/rotation/scale` (scale then rotate about the item centre), reading
   `noteItems` (id→item map maintained by `registerNoteItem`/`unregisterNoteItem`, map
@@ -234,20 +249,25 @@ preview, and leaving edit is `Esc`.
 **Why** the design avoids pitfalls: Qt's `ShapePath` has no stroke gradient, so layered
 strokes + dash are used; storing per-note fields keeps old `main` builds able to
 save without losing anchors/links; model caching avoids rebuilding shapes on text
-edits; overlay click handling uses note-local coordinates (add `root.band` because the
-overlay is offset below the top band). Pins are interactive so endpoints can be
-re-positioned after source/render switches or content changes alter note dimensions
-(normalised anchors inherently drift when the note resizes); drag uses a transient
-override and one commit on release, with pointer coords mapped through the note item
-so tilt/scale are handled. Qt 6.12 QQuickMouseArea source confirms the double-click
-second release emits `released` without `clicked`, hence the `handledDouble` guard;
-double-click reuses `deleteAnchor` so cascade/orphan pruning stays in one place.
-Offscreen Node harness (extracted actual JS helpers) verifies catenary
-sag/taut/vertical fallback, prune cascade, link create/reuse/duplicate/cancel,
-delete cascade with shared anchors, visible-model filtering for stack vs detached
-notes, anchorPoint drag override (pin id / link anchorId), drag clamping,
-commitAnchorDrag rounding/notes/pending update/no-op, cancel, and delete state
-cleanup; Qt 6.12 `ShapePath` enum/`Repeater` Shape test passed.
+edits. There are no connect/delete modes: middle-click and pin clicks feed the same
+`handleDeskClick`, pending is transient, and an invisible TapHandler overlay leaves
+left clicks, cursor feedback, and Flickable scrolling untouched (a MouseArea overlay
+would interfere; Qt 6.12 probes: left click pass-through, middle position relative to
+overlay, pin TapHandler exclusivity, Flickable drag/wheel under overlay). Middle-click
+coordinates add `root.band` because the overlay starts below the top band. Pins are
+interactive so endpoints can be re-positioned after source/render switches or content
+changes alter note dimensions (normalised anchors inherently drift when the note
+resizes); drag uses a transient override and one commit on release, with pointer
+coords mapped through the note item so tilt/scale are handled. Qt 6.12
+QQuickMouseArea source confirms the double-click second release emits `released`
+without `clicked`, hence the `handledDouble` guard; double-click reuses `deleteAnchor`
+so cascade/orphan pruning stays in one place. Offscreen Node harness (extracted actual
+JS helpers) verifies catenary sag/taut/vertical fallback, prune cascade, link
+create/reuse/duplicate/cancel, delete cascade with shared anchors, visible-model
+filtering for stack vs detached notes, anchorPoint drag override (pin id / link
+anchorId), drag clamping, commitAnchorDrag rounding/notes/pending update/no-op, cancel,
+`cancelPendingAnchor`, no-mode `handleDeskClick`, and delete state cleanup; Qt 6.12
+`ShapePath` enum/`Repeater` Shape test passed.
 
 ## Tooling and verification
 
